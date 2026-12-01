@@ -1,0 +1,102 @@
+name: CD
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lightsail-staging
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    # Only deploy successful push builds from this repository, never PR builds.
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      DEPLOY_SHA: ${{ github.event.workflow_run.head_sha }}
+      SSH_HOST: ${{ secrets.SSH_HOST }}
+      SSH_USER: ${{ secrets.SSH_USER }}
+
+    steps:
+      - name: Get the commit tested by CI
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      # Build on GitHub, not on the small Lightsail instance.
+      - name: Build and package backend
+        run: |
+          docker build --platform linux/amd64 \
+            -f backend/Dockerfile \
+            -t "invoiceops-backend:$DEPLOY_SHA" .
+          docker save "invoiceops-backend:$DEPLOY_SHA" | gzip > backend-image.tar.gz
+
+      - name: Configure SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          test -n "$SSH_HOST"
+          test -n "$SSH_USER"
+          test -n "$SSH_PRIVATE_KEY"
+          test -n "$SSH_KNOWN_HOSTS"
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/deploy_key ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<EOF
+          Host lightsail
+            HostName $SSH_HOST
+            User $SSH_USER
+            IdentityFile ~/.ssh/deploy_key
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+            BatchMode yes
+            ConnectTimeout 15
+          EOF
+          chmod 600 ~/.ssh/config
+
+      - name: Transfer deployment files
+        run: |
+          ssh lightsail "umask 077; mkdir -p ~/invoiceops/releases/$DEPLOY_SHA"
+          scp backend-image.tar.gz docker-compose.deploy.yml .env.example \
+            "lightsail:invoiceops/releases/$DEPLOY_SHA/"
+
+      - name: Start backend and check health
+        run: |
+          ssh lightsail bash -s -- "$DEPLOY_SHA" <<'REMOTE'
+          set -euo pipefail
+          release_sha="$1"
+          cd "$HOME/invoiceops"
+          umask 077
+          if [ ! -f .env ]; then
+            cp "releases/$release_sha/.env.example" .env
+            sed -i 's/^ENVIRONMENT=.*/ENVIRONMENT=production/' .env
+          fi
+          cd "releases/$release_sha"
+          sudo -n docker load -i backend-image.tar.gz
+          export BACKEND_IMAGE="invoiceops-backend:$release_sha"
+          if ! sudo -n env BACKEND_IMAGE="$BACKEND_IMAGE" docker compose \
+            --project-name invoiceops --env-file ../../.env \
+            -f docker-compose.deploy.yml up -d --wait --wait-timeout 120; then
+            sudo -n docker compose --project-name invoiceops \
+              --env-file ../../.env -f docker-compose.deploy.yml logs --tail 50 backend
+            exit 1
+          fi
+          rm backend-image.tar.gz
+          REMOTE
+
+      - name: Remove local SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
